@@ -1,61 +1,36 @@
-import os
-import numpy as np
+import streamlit as st
 import pandas as pd
-import matplotlib.pyplot as plt
-import seaborn as sns
-import joblib
-from sklearn.preprocessing import OneHotEncoder, StandardScaler, RobustScaler
-from sklearn.metrics import mean_absolute_error, r2_score
-from sklearn.model_selection import train_test_split
+import numpy as np
 import tensorflow as tf
-from tensorflow.keras.layers import Input, LSTM, Dense, Bidirectional, Masking, Dropout
-from tensorflow.keras.models import Model
-from tensorflow.keras.callbacks import EarlyStopping
-from tensorflow.keras.optimizers import Adam
-
-# ------------------ Load and Prepare Data ------------------
-df = pd.read_csv(r"merged_dataset_new.csv", encoding="latin1")
-df = df.sort_values(by=["sample_id", "age_at_formation"])
-
-# Make d13C numeric and impute
-df['d13C'] = pd.to_numeric(df['d13C'], errors='coerce')
-
-
-# Drop rows where d15N is missing
-df = df.dropna(subset=["d15N"])
-
-print("Unique samples per tooth type:\n", df.groupby("tooth_type")["sample_id"].nunique())
-print("Count of d15N per tooth type:\n", df.groupby("tooth_type")["d15N"].count())
-
-# ------------------ Setup ------------------
-os.makedirs("plots", exist_ok=True)
-os.makedirs("models", exist_ok=True)
-os.makedirs("scalers", exist_ok=True)
-
-# ------------------ Normalization PER INDIVIDUAL ------------------
-scaler_global = StandardScaler()
-df[['d15N', 'd13C', 'age_at_formation']] = scaler_global.fit_transform(
-    df[['d15N', 'd13C', 'age_at_formation']]
-)
-joblib.dump(scaler_global, "scalers/global_scaler.save")
-
-# ------------------ Δ FEATURES ------------------
-df = df.sort_values(['sample_id', 'age_at_formation'])
-df['delta_d15N'] = df.groupby('sample_id')['d15N'].diff().fillna(0)
-df['delta_d13C'] = df.groupby('sample_id')['d13C'].diff().fillna(0)
-
-# ------------------ Rolling Averages ------------------
-# 3-point centered rolling average per individual
-df['d15N_roll3'] = df.groupby('sample_id')['d15N'].transform(
-    lambda x: x.rolling(window=3, min_periods=1, center=True).mean()
-)
-df['d13C_roll3'] = df.groupby('sample_id')['d13C'].transform(
-    lambda x: x.rolling(window=3, min_periods=1, center=True).mean()
-)
-
-# ------------------ Slopes (local linear regression) ------------------
+import joblib
+import matplotlib.pyplot as plt
 from sklearn.linear_model import LinearRegression
 
+# -------------------- Load scalers & encoders --------------------
+scaler_global = joblib.load("scalers/global_scaler.save")
+scaler_weaning = joblib.load("scalers/scaler_weaning_log.save")
+max_len = joblib.load("scalers/max_len.save")
+seq_lengths = joblib.load("scalers/seq_lengths.save")  # optional
+tooth_encoder = joblib.load("scalers/tooth_type_encoder.save")
+
+# -------------------- Streamlit layout --------------------
+st.set_page_config(page_title="WEAN LSTM Predictor", layout="centered")
+st.markdown("<h1 style='color:#FF69B4; text-align:center;'>WEAN LSTM Predictor</h1>", unsafe_allow_html=True)
+st.markdown("<p style='color:#1E90FF; text-align:center;'>Upload your CSV to predict weaning duration.</p>", unsafe_allow_html=True)
+
+# -------------------- Load model --------------------
+@st.cache_resource
+def load_model(path="models/tlstm_model_best.keras"):
+    return tf.keras.models.load_model(path)
+
+model = load_model()
+
+uploaded = st.file_uploader(
+    "Upload CSV with at least columns: sample_id, tooth_type, age_at_formation, d15N, d13C",
+    type="csv"
+)
+
+# -------------------- Feature Engineering --------------------
 def compute_slopes(group, col, window=3):
     values = group[col].values
     ages = group['age_at_formation'].values
@@ -69,260 +44,181 @@ def compute_slopes(group, col, window=3):
             reg = LinearRegression().fit(X, y)
             slopes[i] = reg.coef_[0]
         else:
-            slopes[i] = 0
+            slopes[i] = 0.0
     return slopes
 
-df['d15N_slope'] = df.groupby('sample_id').apply(lambda g: compute_slopes(g, 'd15N')).explode().astype(float).values
-df['d13C_slope'] = df.groupby('sample_id').apply(lambda g: compute_slopes(g, 'd13C')).explode().astype(float).values
+def prepare_sequence(ind_df):
+    df = (
+        ind_df.copy()
+        .sort_values('age_at_formation', kind='stable')
+        .reset_index(drop=True)
+    )
+    # scale numeric features
+    arr = scaler_global.transform(df[['d15N', 'd13C', 'age_at_formation']])
+    df[['d15N','d13C','age_at_formation']] = arr
 
+    # delta features
+    df['delta_d15N'] = df['d15N'].diff().fillna(0)
+    df['delta_d13C'] = df['d13C'].diff().fillna(0)
+    df['delta_age'] = df['age_at_formation'].diff().fillna(0)
 
-# Normalize target globally
-# Apply log transform (add small constant to avoid log(0))
-df["weaning_duration_log"] = np.log1p(df["weaning_duration.y"])
+    # rolling means
+    df['d15N_roll3'] = df['d15N'].rolling(3, min_periods=1, center=True).mean()
+    df['d13C_roll3'] = df['d13C'].rolling(3, min_periods=1, center=True).mean()
 
-# Then scale it
-scaler_weaning = RobustScaler()
-df["weaning_duration_log"] = scaler_weaning.fit_transform(df[["weaning_duration_log"]])
-joblib.dump(scaler_weaning, "scalers/scaler_weaning_log.save")
+    # slopes
+    df['d15N_slope'] = compute_slopes(df, 'd15N')
+    df['d13C_slope'] = compute_slopes(df, 'd13C')
 
+    # numeric features
+    X_seq = df[['d15N','age_at_formation','d13C',
+                'delta_d15N','delta_d13C','d15N_roll3','d13C_roll3',
+                'd15N_slope','d13C_slope','delta_age']].values.astype('float32')
 
-# ------------------ Prepare Sequences ------------------
-X, y, groups, tooth_types = [], [], [], []
+    # tooth type one-hot
+    tt = df['tooth_type'].iloc[0]
+    if tt in tooth_encoder.categories_[0]:
+        tt_onehot = tooth_encoder.transform([[tt]])  # returns ndarray
+    else:
+        tt_onehot = np.zeros((1, len(tooth_encoder.categories_[0])), dtype=np.float32)
+    tt_seq = np.repeat(tt_onehot, X_seq.shape[0], axis=0)
 
-for tooth_type, sub in df.groupby("tooth_type"):
-    for sample_id, group in sub.groupby("sample_id"):
-        if group["weaning_duration.y"].nunique() != 1:
-            continue
-        label = group["weaning_duration.y"].iloc[0]
-        seq = group[[
-            "d15N", "age_at_formation", "d13C",
-            "delta_d15N", "delta_d13C",
-            "d15N_roll3", "d13C_roll3",
-            "d15N_slope", "d13C_slope"
-        ]].values.astype("float32")
-        X.append(seq)
-        y.append(label)
-        groups.append(sample_id)
-        tooth_types.append(tooth_type)
+    # concatenate
+    X_seq_full = np.concatenate([X_seq, tt_seq], axis=1)
 
-max_len = max(len(seq) for seq in X)
-X_padded = tf.keras.preprocessing.sequence.pad_sequences(
-    X, maxlen=max_len, dtype="float32", padding="post", value=0.0
-)
-y = np.array(y)
-groups = np.array(groups)
-tooth_types = np.array(tooth_types)
-joblib.dump(max_len, "scalers/max_len.save")
+    # pad
+    X_padded = tf.keras.preprocessing.sequence.pad_sequences(
+        [X_seq_full], maxlen=max_len, dtype="float32", padding="post", value=0.0
+    )
+    return X_padded
 
-print(f"Padded sequences shape (with Δ features): {X_padded.shape}")
-
-# ------------------ One-hot encode tooth type ------------------
-enc = OneHotEncoder(sparse_output=False)
-tooth_onehot = enc.fit_transform(tooth_types.reshape(-1, 1))
-joblib.dump(enc, "scalers/tooth_type_encoder.save")
-
-# expand one-hot across time dimension
-n_tooth_types = tooth_onehot.shape[1]
-tooth_expanded = np.repeat(tooth_onehot[:, np.newaxis, :], max_len, axis=1)
-
-# concatenate to X_padded -> new shape (samples, time, features + n_tooth_types)
-X_full = np.concatenate([X_padded, tooth_expanded], axis=-1)
-print("New input shape with Δ features and tooth type:", X_full.shape)
-
-# ------------------ Build Model ------------------
-def build_model(input_shape, units=64, lr=0.0005, dropout_rate=0.3):
-    X_in = Input(shape=input_shape)
-    mask = Masking(mask_value=0.0)(X_in)
-
-    lstm_1 = Bidirectional(LSTM(units, return_sequences=True,
-                                kernel_regularizer=tf.keras.regularizers.l2(1e-4)))(mask)
-    drop_1 = Dropout(dropout_rate)(lstm_1)
-
-    lstm_2 = Bidirectional(LSTM(units // 2, return_sequences=False,
-                                kernel_regularizer=tf.keras.regularizers.l2(1e-4)))(drop_1)
-    drop_2 = Dropout(dropout_rate)(lstm_2)
-
-    out = Dense(1)(drop_2)
-    model = Model(inputs=X_in, outputs=out)
-    model.compile(optimizer=Adam(learning_rate=lr), loss="mse", metrics=['mae'])
-    return model
-
-# ------------------ Helper Functions ------------------
-def bootstrap_metrics_fast(y_true, y_pred, n_bootstrap=1000):
-    rng = np.random.default_rng(42)
-    boot_metrics = []
-    n = len(y_true)
-    for _ in range(n_bootstrap):
-        idx = rng.choice(np.arange(n), size=n, replace=True)
-        y_b, y_p = y_true[idx], y_pred[idx]
-        rmse = np.sqrt(np.mean((y_p - y_b) ** 2))
-        mae = mean_absolute_error(y_b, y_p)
-        r2 = r2_score(y_b, y_p)
-        boot_metrics.append((rmse, mae, r2))
-    return np.percentile(boot_metrics, [2.5, 97.5], axis=0)
+# -------------------- MC Dropout Prediction --------------------
+@tf.function
+def _predict_with_dropout(model, X):
+    return model(X, training=True)
 
 def mc_dropout_predict(model, X, n_samples=100):
-    """MC Dropout: run model multiple times with dropout active"""
     y_preds = []
     for _ in range(n_samples):
-        y_pred = model(X, training=True).numpy().flatten()
-        y_preds.append(y_pred)
-    y_preds = np.array(y_preds)
-    y_mean = y_preds.mean(axis=0)
-    y_std = y_preds.std(axis=0)
-    return y_mean, y_std
+        y_pred = _predict_with_dropout(model, X)
+        y_preds.append(y_pred.numpy().flatten())
+    return np.array(y_preds)
 
-# ------------------ Train/test split by sample_id ------------------
-unique_ids = np.unique(groups)
-train_ids, test_ids = train_test_split(unique_ids, test_size=0.2, random_state=42)
-train_mask = np.isin(groups, train_ids)
-test_mask = np.isin(groups, test_ids)
+# -------------------- Main App --------------------
+if uploaded is not None:
+    df_new = pd.read_csv(uploaded)
+    df_new.columns = df_new.columns.str.strip()
+    # Convert measurements to numeric
+    numeric_cols = ['age_at_formation', 'd15N', 'd13C']
 
-X_train, y_train = X_full[train_mask], y[train_mask]
-X_test, y_test = X_full[test_mask], y[test_mask]
+    for col in numeric_cols:
+        if col in df_new.columns:
+            df_new[col] = pd.to_numeric(
+                df_new[col].astype(str).str.replace(',', '.', regex=False),
+                errors='coerce'
+            )
 
-print(f"Train shape: {X_train.shape}, Test shape: {X_test.shape}")
+    # Remove rows with missing essential measurements
+    df_new = df_new.dropna(
+        subset=['sample_id', 'tooth_type', 'age_at_formation', 'd15N', 'd13C']
+    )
 
-# ------------------ Train model ------------------
-input_shape = (X_full.shape[1], X_full.shape[2])
-model = build_model(input_shape)
-es = EarlyStopping(monitor="val_loss", patience=50, restore_best_weights=True)
+    # Sort by individual and age
+    df_new = df_new.sort_values(
+        ['sample_id', 'age_at_formation'],
+        kind='stable'
+    ).reset_index(drop=True)
+    st.dataframe(df_new.head())
 
-# ------------------ Hyperparameter Search ------------------
-param_grid = {
-    "units": [64, 128],
-    "dropout_rate": [0.2, 0.3, 0.4],
-    "lr": [0.001, 0.0005],
-    "batch_size": [16, 32]
-}
+    if not {'sample_id','tooth_type','age_at_formation','d15N','d13C'}.issubset(df_new.columns):
+        st.error("CSV must contain columns: sample_id, tooth_type, age_at_formation, d15N, d13C")
+    else:
+        # --- Individual prediction ---
+        individuals = df_new['sample_id'].unique()
+        selected_ind = st.selectbox("Select individual", individuals)
 
-best_params = None
-best_r2 = -np.inf
-results = []
+        ind_df = (
+            df_new[df_new['sample_id'] == selected_ind]
+            .copy()
+            .sort_values('age_at_formation', kind='stable')
+            .reset_index(drop=True)
+        )
+        if not ind_df.empty:
+            X_padded = prepare_sequence(ind_df)
+            y_pred_samples_scaled = mc_dropout_predict(model, X_padded, n_samples=100)
+            inv_log = scaler_weaning.inverse_transform(y_pred_samples_scaled.reshape(-1,1)).flatten()
+            y_pred_samples = np.expm1(inv_log)
 
-for units in param_grid["units"]:
-    for dropout in param_grid["dropout_rate"]:
-        for lr in param_grid["lr"]:
-            for batch_size in param_grid["batch_size"]:
-                print(f"Testing units={units}, dropout={dropout}, lr={lr}, batch={batch_size}")
-                model = build_model(input_shape, units=units, lr=lr, dropout_rate=dropout)
-                es = EarlyStopping(monitor="val_loss", patience=10, restore_best_weights=True, verbose=0)
-                history = model.fit(
-                    X_train, y_train,
-                    validation_data=(X_test, y_test),
-                    epochs=100,
-                    batch_size=batch_size,
-                    callbacks=[es],
-                    verbose=0
+            y_mean = np.mean(y_pred_samples)
+            y_low = np.percentile(y_pred_samples,2.5)
+            y_high = np.percentile(y_pred_samples,97.5)
+
+            st.markdown(f"<p style='color:#FF69B4; font-weight:bold;'>Predicted weaning for {selected_ind}: {y_mean:.2f} yrs (95% CI {y_low:.2f}-{y_high:.2f})</p>", unsafe_allow_html=True)
+
+            # plot
+            fig, ax1 = plt.subplots()
+            ax1.plot(ind_df['age_at_formation'], ind_df['d15N'], 'o-', color='#1E90FF', label='Observed δ15N')
+            ax1.set_xlabel('Age at formation (years)')
+            ax1.set_ylabel('δ15N (‰)', color='#1E90FF')
+            ax1.tick_params(axis='y', labelcolor='#1E90FF')
+
+            ax2 = ax1.twinx()
+            ax2.plot(ind_df['age_at_formation'], ind_df['d13C'], 's-', color='#FACC80', label='Observed δ13C')
+            ax2.set_ylabel('δ13C (‰)', color='#FACC80')
+            ax2.tick_params(axis='y', labelcolor='#FACC80')
+
+            ax1.axvspan(y_low, y_high, color='#FFB6C1', alpha=0.3, label='Predicted weaning 95% CI')
+            ax1.axvline(x=y_mean, color='#FF69B4', linestyle='--', label=f'Mean predicted {y_mean:.2f} yrs')
+
+            lines1, labels1 = ax1.get_legend_handles_labels()
+            lines2, labels2 = ax2.get_legend_handles_labels()
+            ax1.legend(
+                lines1 + lines2,
+                labels1 + labels2,
+                loc='upper center',
+                bbox_to_anchor=(0.5, -0.18),
+                ncol=2,
+                frameon=False
+            )
+            st.pyplot(fig)
+
+        # --- Batch prediction for all individuals ---
+        if st.button("Predict and Export All Individuals"):
+            results = []
+            for ind in individuals:
+                ind_df = (
+                    df_new[df_new['sample_id'] == ind]
+                    .copy()
+                    .sort_values('age_at_formation', kind='stable')
+                    .reset_index(drop=True)
                 )
-                y_pred_mean, _ = mc_dropout_predict(model, X_test, n_samples=30)
+                if ind_df.empty:
+                    continue
 
-                # Back-transform to original scale
-                y_pred_scaled = scaler_weaning.inverse_transform(y_pred_mean.reshape(-1,1)).flatten()
-                y_pred_original = np.expm1(y_pred_scaled)
-                y_test_scaled = scaler_weaning.inverse_transform(y_test.reshape(-1,1)).flatten()
-                y_test_original = np.expm1(y_test_scaled)
+                X_padded = prepare_sequence(ind_df)
+                y_pred_samples_scaled = mc_dropout_predict(model, X_padded, n_samples=100)
+                inv_log = scaler_weaning.inverse_transform(y_pred_samples_scaled.reshape(-1,1)).flatten()
+                y_pred_samples = np.expm1(inv_log)
 
-                r2 = r2_score(y_test_original, y_pred_original)
-                results.append((units, dropout, lr, batch_size, r2))
-                if r2 > best_r2:
-                    best_r2 = r2
-                    best_params = (units, dropout, lr, batch_size)
+                y_mean = np.mean(y_pred_samples)
+                y_low = np.percentile(y_pred_samples,2.5)
+                y_high = np.percentile(y_pred_samples,97.5)
 
-print("Best params:", best_params, "Best R2:", best_r2)
+                results.append({
+                    "sample_id": ind,
+                    "pred_mean": y_mean,
+                    "pred_2.5%": y_low,
+                    "pred_97.5%": y_high
+                })
 
-# ------------------ Retrain Final Model with Best Params ------------------
-units, dropout, lr, batch_size = best_params
-model = build_model(input_shape, units=units, lr=lr, dropout_rate=dropout)
-es = EarlyStopping(monitor="val_loss", patience=50, restore_best_weights=True)
+            results_df = pd.DataFrame(results)
+            st.dataframe(results_df)
 
-history = model.fit(
-    X_train, y_train,
-    validation_data=(X_test, y_test),
-    epochs=200,
-    batch_size=batch_size,
-    callbacks=[es],
-    verbose=1
-)
+            csv = results_df.to_csv(index=False)
+            st.download_button(
+                label="Download Predictions CSV",
+                data=csv,
+                file_name="weaning_predictions.csv",
+                mime="text/csv"
+            )
 
-
-# ------------------ Evaluate with MC Dropout ------------------
-y_pred_mean, y_pred_std = mc_dropout_predict(model, X_test, n_samples=100)
-
-# Reverse normalization and log1p transform for predictions
-y_pred_scaled = scaler_weaning.inverse_transform(y_pred_mean.reshape(-1,1)).flatten()
-y_pred_original = np.expm1(y_pred_scaled)
-
-# Do the same for y_test
-y_test_scaled = scaler_weaning.inverse_transform(y_test.reshape(-1,1)).flatten()
-y_test_original = np.expm1(y_test_scaled)
-
-# Compute metrics on the original scale
-rmse = np.sqrt(np.mean((y_pred_original - y_test_original) ** 2))
-mae = mean_absolute_error(y_test_original, y_pred_original)
-r2 = r2_score(y_test_original, y_pred_original)
-print(f"MC Dropout Predictions (original scale) - RMSE: {rmse:.3f}, MAE: {mae:.3f}, R2: {r2:.3f}")
-
-# Bootstrap confidence intervals (original scale)
-ci = bootstrap_metrics_fast(y_test_original, y_pred_original, n_bootstrap=1000)
-print(f"95% CI RMSE: {ci[:,0]}, MAE: {ci[:,1]}, R2: {ci[:,2]}")
-
-# ------------------ Save model ------------------
-model.save("models/tlstm_model_best.keras")
-
-# ------------------ Plot Training Loss ------------------
-plt.figure(figsize=(8,5))
-plt.plot(history.history['loss'], label='Train Loss')
-plt.plot(history.history['val_loss'], label='Validation Loss')
-plt.xlabel('Epochs')
-plt.ylabel('MSE')
-plt.title('Training History')
-plt.legend()
-plt.grid(True)
-plt.tight_layout()
-plt.savefig("plots/loss_curve.png", dpi=300)
-plt.close()
-
-# ------------------ Plot Predictions with Uncertainty ------------------
-plt.figure(figsize=(6,6))
-plt.errorbar(y_test_original, y_pred_original, yerr=y_pred_std, fmt='o', alpha=0.5,
-             ecolor='gray', capsize=2)
-plt.plot([y_test_original.min(), y_test_original.max()],
-         [y_test_original.min(), y_test_original.max()], 'r--')
-plt.xlabel("True Weaning Duration")
-plt.ylabel("Predicted Weaning Duration")
-plt.title("Predictions with MC Dropout Uncertainty")
-plt.grid(True)
-plt.tight_layout()
-plt.savefig("plots/pred_vs_actual.png", dpi=300)
-plt.close()
-
-# ------------------ Residual Analysis ------------------
-residuals = y_test_original - y_pred_original
-ages = X_test[:, :, 1].max(axis=1)  # max age per sample
-
-# Residuals vs Age
-plt.figure(figsize=(6,5))
-sns.scatterplot(x=ages, y=residuals, alpha=0.6)
-plt.axhline(0, color='r', linestyle='--')
-plt.xlabel("Age at Formation (Normalized)")
-plt.ylabel("Residual (True - Predicted)")
-plt.title("Residuals vs Age")
-plt.grid(True)
-plt.tight_layout()
-plt.savefig("plots/residuals_vs_age.png", dpi=300)
-plt.close()
-
-# Residuals vs Tooth Type
-plt.figure(figsize=(6,5))
-sns.boxplot(x=tooth_types[test_mask], y=residuals)
-plt.axhline(0, color='r', linestyle='--')
-plt.xlabel("Tooth Type")
-plt.ylabel("Residual (True - Predicted)")
-plt.title("Residuals vs Tooth Type")
-plt.grid(True)
-plt.tight_layout()
-plt.savefig("plots/residuals_vs_tooth_type.png", dpi=300)
-plt.close()
-
-print("Training, MC Dropout uncertainty, and residual plots completed and saved.")
